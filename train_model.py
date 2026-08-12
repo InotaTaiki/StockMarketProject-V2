@@ -3,6 +3,7 @@ load_dotenv()
 
 import time
 import shutil
+import warnings
 import joblib
 import numpy as np
 import pandas as pd
@@ -11,11 +12,22 @@ from pathlib import Path
 from sklearn.metrics import accuracy_score, roc_auc_score
 from lightgbm import LGBMClassifier
 
-from data_sources import fetch_yfinance_price_history, fetch_yfinance_financials
+from data_sources import (
+    fetch_yfinance_price_history,
+    fetch_polygon_financials,
+    fetch_yfinance_financials,
+    fetch_polygon_news_sentiment,
+)
+
+# Suppress runtime warnings from empty slice calculations
+warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 MODEL_DIR = Path("models")
 MODEL_DIR.mkdir(exist_ok=True)
 MODEL_PATH = MODEL_DIR / "lightgbm_stock_signal.pkl"
+
+CACHE_PATH = Path("data/sentiment_cache.csv")
+CACHE_PATH.parent.mkdir(exist_ok=True)
 
 TICKERS_POOL = [
     "AAPL", "MSFT", "AMZN", "TSLA", "NVDA", "META", "GOOGL", "AMD", "INTC", "NFLX",
@@ -24,16 +36,109 @@ TICKERS_POOL = [
 ]
 
 
-def collect_bulk_api_data() -> pd.DataFrame:
+def load_sentiment_cache() -> pd.DataFrame:
+    """Loads the disk cache for weekly news sentiment data."""
+    if CACHE_PATH.exists():
+        df = pd.read_csv(CACHE_PATH, parse_dates=["date"])
+        df["date"] = df["date"].dt.tz_localize(None).dt.normalize()
+        for num_col in ["news_sentiment_score", "news_volume_7d", "news_sentiment_momentum"]:
+            if num_col in df.columns:
+                df[num_col] = pd.to_numeric(df[num_col], errors="coerce").fillna(0.0)
+        return df
+    return pd.DataFrame(columns=[
+        "ticker", "date", "news_sentiment_score", "news_volume_7d", "news_sentiment_momentum"
+    ])
+
+
+def save_sentiment_cache(cache_df: pd.DataFrame):
+    """Saves updated news sentiment rows to disk cache."""
+    cache_df.to_csv(CACHE_PATH, index=False)
+
+
+def _parse_financials(raw_quarters: list) -> pd.DataFrame:
+    rows = []
+    for q in raw_quarters:
+        fin    = q.get("financials", {})
+        income = fin.get("income_statement", {})
+        bal    = fin.get("balance_sheet", {})
+        cf     = fin.get("cash_flow_statement", {})
+
+        def _val(d, *keys):
+            for k in keys:
+                v = d.get(k)
+                if isinstance(v, dict):
+                    v = v.get("value")
+                if v is not None:
+                    try:
+                        return float(v)
+                    except (TypeError, ValueError):
+                        pass
+            return np.nan
+
+        period = (
+            q.get("filing_date")
+            or q.get("report_period")
+            or q.get("period_of_report_date")
+            or ""
+        )
+        period_dt   = pd.to_datetime(period, errors="coerce")
+        revenue     = _val(income, "revenues", "total_revenues")
+        assets      = _val(bal,    "assets", "total_assets")
+        liabilities = _val(bal,    "liabilities", "total_liabilities")
+        cash_flow   = _val(cf,     "net_cash_flow", "net_cash_from_operating_activities", "cash_flow")
+        net_income  = _val(income, "net_income_loss", "net_income", "profit_loss")
+
+        rows.append({
+            "period":      period,
+            "period_dt":   period_dt,
+            "revenue":     revenue,
+            "assets":      assets,
+            "liabilities": liabilities,
+            "cash_flow":   cash_flow,
+            "net_income":  net_income,
+        })
+
+    if not rows:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(rows)
+    df = df.dropna(subset=["period_dt"]).copy()
+    df["period_dt"] = pd.to_datetime(df["period_dt"], errors="coerce")
+    df = df.sort_values("period_dt").reset_index(drop=True)
+    df["date"] = df["period_dt"].dt.normalize().astype("datetime64[us]")
+
+    df["revenue_growth_qoq"] = df["revenue"].pct_change()
+    df["asset_growth_qoq"]   = df["assets"].pct_change()
+    df["liability_ratio"]    = (df["liabilities"] / df["assets"]).clip(0, 5)
+    df["cash_flow_to_assets"]= (df["cash_flow"]   / df["assets"]).clip(-5, 5)
+
+    df[["revenue_growth_qoq", "asset_growth_qoq",
+        "liability_ratio", "cash_flow_to_assets"]] = (
+        df[["revenue_growth_qoq", "asset_growth_qoq",
+            "liability_ratio", "cash_flow_to_assets"]]
+        .fillna(0)
+    )
+    return df
+
+
+def collect_bulk_api_data(max_live_weeks_per_ticker: int = 1) -> pd.DataFrame:
+    """
+    Collects bulk price, financial, and sentiment data.
+    
+    :param max_live_weeks_per_ticker: Maximum un-cached weeks to fetch live via API per ticker.
+                                       - Set to 1 for an initial fast run.
+                                       - Set to 0 to exclusively use cached data (~15 sec total).
+                                       - Set to None to fetch all missing weeks without limit.
+    """
     all_frames = []
-    print(f"Starting bulk data collection for {len(TICKERS_POOL)} tickers using yfinance...")
-    print("(yfinance provides free access to ~10 years of daily data per ticker)\n")
+    sentiment_cache = load_sentiment_cache()
+
+    print(f"Starting bulk data collection for {len(TICKERS_POOL)} tickers...")
+    print(f"Loaded {len(sentiment_cache)} cached sentiment records from {CACHE_PATH}\n")
 
     for ticker in TICKERS_POOL:
         print(f"  Fetching: {ticker}")
-        # Match the available quarterly financial window so most rows retain
-        # real fundamental features instead of falling back to zeros.
-        results = fetch_yfinance_price_history(ticker, days=548)  # ~18 months
+        results = fetch_yfinance_price_history(ticker, days=1095)
         if not results:
             print(f"    No price data for {ticker}, skipping.")
             continue
@@ -45,8 +150,14 @@ def collect_bulk_api_data() -> pd.DataFrame:
         price_df["date"]   = pd.to_datetime(price_df["date"], unit="ms").dt.normalize().astype("datetime64[us]")
         price_df["ticker"] = ticker
 
-        # Fetch financials from yfinance — free, no rate limits
-        fin_df = fetch_yfinance_financials(ticker)
+        # Fetch Fundamentals (Polygon primary, fallback to yfinance)
+        try:
+            raw_fin = fetch_polygon_financials(ticker, limit=20)
+            if not raw_fin:
+                raise ValueError("Polygon returned no financial results")
+            fin_df = _parse_financials(raw_fin)
+        except Exception as exc:
+            fin_df = fetch_yfinance_financials(ticker)
 
         if fin_df.empty:
             for col in ["revenue_growth_qoq", "asset_growth_qoq",
@@ -69,8 +180,69 @@ def collect_bulk_api_data() -> pd.DataFrame:
                            "net_income"]].fillna(0)
             )
 
+        # ── Sentiment Collection with Disk Cache ────────────────────────
+        unique_weeks = price_df["date"].dt.to_period("W").unique()
+        sorted_weeks = sorted([w.end_time.date() for w in unique_weeks], reverse=True)
+
+        fetched_count = 0
+        new_cache_rows = []
+
+        for week_end in sorted_weeks:
+            week_ts = pd.Timestamp(week_end).normalize()
+
+            if not sentiment_cache.empty:
+                cached_mask = (
+                    (sentiment_cache["ticker"] == ticker) & 
+                    (sentiment_cache["date"] == week_ts)
+                )
+                if cached_mask.any():
+                    continue  # Already cached!
+
+            if max_live_weeks_per_ticker is not None and fetched_count >= max_live_weeks_per_ticker:
+                continue
+
+            print(f"    [API] Fetching live news sentiment for {ticker} (Week ending {week_end})...")
+            sentiment = fetch_polygon_news_sentiment(ticker, week_end, lookback_days=7)
+            
+            row = {
+                "ticker": ticker,
+                "date": week_ts,
+                "news_sentiment_score": float(sentiment.get("news_sentiment_score", 0.0)),
+                "news_volume_7d": float(sentiment.get("news_volume_7d", 0.0)),
+                "news_sentiment_momentum": float(sentiment.get("news_sentiment_momentum", 0.0)),
+            }
+            new_cache_rows.append(row)
+            fetched_count += 1
+            time.sleep(13)
+
+        if new_cache_rows:
+            new_df = pd.DataFrame(new_cache_rows)
+            sentiment_cache = pd.concat([sentiment_cache, new_df], ignore_index=True)
+            sentiment_cache = sentiment_cache.drop_duplicates(subset=["ticker", "date"])
+            save_sentiment_cache(sentiment_cache)
+
+        # Merge cached sentiment into price_df
+        ticker_cache = sentiment_cache[sentiment_cache["ticker"] == ticker].copy()
+        if not ticker_cache.empty:
+            ticker_cache["date"] = ticker_cache["date"].astype("datetime64[us]")
+            ticker_cache = ticker_cache.sort_values("date")
+            price_df = price_df.sort_values("date")
+            price_df = pd.merge_asof(
+                price_df, 
+                ticker_cache.drop(columns=["ticker"]), 
+                on="date", 
+                direction="backward"
+            )
+        else:
+            price_df["news_sentiment_score"]    = 0.0
+            price_df["news_volume_7d"]          = 0.0
+            price_df["news_sentiment_momentum"] = 0.0
+
+        price_df[["news_sentiment_score", "news_volume_7d", "news_sentiment_momentum"]] = (
+            price_df[["news_sentiment_score", "news_volume_7d", "news_sentiment_momentum"]].fillna(0.0)
+        )
+
         all_frames.append(price_df)
-        # Slight delay to be respectful to Yahoo Finance servers
         time.sleep(0.5)
 
     if not all_frames:
@@ -78,7 +250,7 @@ def collect_bulk_api_data() -> pd.DataFrame:
 
     combined = pd.concat(all_frames, ignore_index=True)
     combined = combined.sort_values(["ticker", "date"]).reset_index(drop=True)
-    print(f"  Total rows collected: {len(combined)}")
+    print(f"\nTotal dataset rows collected: {len(combined)}")
     return combined
 
 
@@ -99,12 +271,11 @@ def build_features(frame: pd.DataFrame) -> pd.DataFrame:
     df["volume_avg_10d"] = (
         df.groupby("ticker")["volume"].rolling(10).mean().reset_index(0, drop=True)
     )
-    # Normalized volume spike detector — works the same across all price levels
     df["volume_anomaly_ratio"] = (
         df["volume"] / (df["volume_avg_10d"] + 1)
     ).clip(0, 10)
 
-    # ── RSI — Wilder's EWM, grouped per ticker to prevent cross-ticker bleed ──
+    # ── RSI — Wilder's EWM ────────────────────────────────────────────────
     def _wilder_rsi(closes: pd.Series, period: int = 14) -> pd.Series:
         delta    = closes.diff()
         gain     = delta.clip(lower=0)
@@ -116,7 +287,7 @@ def build_features(frame: pd.DataFrame) -> pd.DataFrame:
 
     df["rsi_14"] = df.groupby("ticker")["close"].transform(_wilder_rsi)
 
-    # ── MACD — grouped to prevent cross-ticker bleed ───────────────────────
+    # ── MACD ──────────────────────────────────────────────────────────────
     ema12 = df.groupby("ticker")["close"].transform(
         lambda x: x.ewm(span=12, adjust=False).mean()
     )
@@ -129,44 +300,49 @@ def build_features(frame: pd.DataFrame) -> pd.DataFrame:
     )
     df["macd_hist"] = df["macd_line"] - df["macd_signal"]
 
-    # ── Earnings surprise — did net income beat the prior quarter? ─────────
+    # ── Earnings surprise ──────────────────────────────────────────────────
     df["earnings_surprise"] = df.groupby("ticker")["net_income"].transform(
         lambda x: x.diff().apply(
             lambda v: 1.0 if v > 0 else (-1.0 if v < 0 else 0.0)
         )
     ).fillna(0.0)
 
-    # ── Clip fundamentals to prevent outlier drift ─────────────────────────
+    # ── Clip fundamentals ──────────────────────────────────────────────────
     df["revenue_growth_qoq"] = df["revenue_growth_qoq"].clip(-2.0, 2.0)
     df["asset_growth_qoq"]   = df["asset_growth_qoq"].clip(-2.0, 2.0)
     df["liability_ratio"]    = df["liability_ratio"].clip(0.0, 5.0)
     df["cash_flow_to_assets"]= df["cash_flow_to_assets"].clip(-5.0, 5.0)
 
-    # 14 features — must match app.py build_model_features exactly
+    # 17 features — including news sentiment metrics
     feature_cols = [
         "price_change_pct", "return_1d", "return_5d", "return_10d",
         "volatility_10d", "volume_avg_10d", "volume_anomaly_ratio",
         "revenue_growth_qoq", "asset_growth_qoq", "liability_ratio",
         "cash_flow_to_assets", "rsi_14", "macd_hist", "earnings_surprise",
+        "news_sentiment_score", "news_volume_7d", "news_sentiment_momentum",
     ]
 
-    X = df[feature_cols]
+    X = df[feature_cols].copy()
+
+    # Enforce strict float dtype for all features to satisfy LightGBM
+    for col in feature_cols:
+        X[col] = pd.to_numeric(X[col], errors="coerce").fillna(0.0)
+
     X = X.replace([np.inf, -np.inf], np.nan).fillna(0.0)
     return X
 
 
-def build_labels(frame: pd.DataFrame, horizon: int = 5) -> pd.Series:
+def build_labels(frame: pd.DataFrame, horizon: int = 63) -> pd.Series:
     future_close   = frame.groupby("ticker")["close"].shift(-horizon)
     target_returns = (future_close - frame["close"]) / frame["close"]
-    # 1% threshold — realistic target that gives the model enough
-    # positive examples to learn from (was 2% which was too strict)
-    labels = (target_returns > 0.01).astype("Int64")
+    labels = (target_returns > 0.05).astype("Int64")
     labels[target_returns.isna()] = pd.NA
     return labels
 
 
 def train():
-    frame = collect_bulk_api_data()
+    # Set max_live_weeks_per_ticker=0 to run instantly off local disk cache (~15 seconds)
+    frame = collect_bulk_api_data(max_live_weeks_per_ticker=0)
     print(f"Loaded {len(frame)} rows across {frame['ticker'].nunique()} tickers")
 
     y = build_labels(frame)
@@ -176,8 +352,6 @@ def train():
     X = X.loc[valid]
     y = y.loc[valid].astype(int)
 
-    # Per-ticker time-based split — every ticker appears in both train and
-    # test, and test rows are always chronologically after train rows
     train_idx, test_idx = [], []
     for ticker, grp in frame.loc[valid].groupby("ticker"):
         n      = len(grp)
@@ -189,7 +363,6 @@ def train():
     y_train, y_test = y.loc[train_idx], y.loc[test_idx]
     print(f"Training on {len(X_train)} rows, testing on {len(X_test)} rows")
 
-    # Correct for class imbalance
     pos   = int(y_train.sum())
     neg   = len(y_train) - pos
     scale = neg / pos if pos > 0 else 1.0
@@ -212,7 +385,6 @@ def train():
     print("Test ROC AUC Score:", round(roc_auc_score(y_test, y_proba), 4))
     print("Feature count:", X_train.shape[1])
 
-    # Timestamped backup so every retrain is recoverable
     if MODEL_PATH.exists():
         ts     = datetime.now().strftime("%Y%m%d_%H%M")
         backup = MODEL_PATH.with_name(f"lightgbm_stock_signal_{ts}.pkl")

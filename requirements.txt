@@ -1,12 +1,10 @@
 fastapi
 uvicorn
-jinja2
-requests
-gunicorn
 pandas
 numpy
-scikit-learn
-lightgbm
+requests
 joblib
-yfinance
+lightgbm
+scikit-learn
 python-dotenv
+yfinance

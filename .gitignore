@@ -14,3 +14,7 @@ logs/
 
 # Data folder (fetched fresh from API)
 data/
+
+# Explicit data ignores (ensure local caches and CSVs never get committed)
+data/sentiment_cache.csv
+data/*.csv

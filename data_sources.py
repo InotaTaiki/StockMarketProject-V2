@@ -9,20 +9,25 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
+from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+
+# Shared analyzer instance — instantiating once is more efficient
+_VADER = SentimentIntensityAnalyzer()
+
 # ── API Keys ──────────────────────────────────────────────────────────────────
 POLYGON_API_KEY       = os.getenv("POLYGON_API_KEY", "").strip()
 ALPHA_VANTAGE_API_KEY = os.getenv("ALPHA_VANTAGE_API_KEY", "").strip()
 
 if not POLYGON_API_KEY:
-    raise EnvironmentError(
-        "POLYGON_API_KEY is not set. "
-        "Create a .env file with POLYGON_API_KEY=your_key_here "
-        "and load it before starting the app."
+    print(
+        "POLYGON_API_KEY is not set; live Polygon financials will be unavailable. "
+        "The training pipeline will fall back to yfinance data."
     )
 
 
 def _polygon_request(path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    url     = f"https://api.polygon.io{path}"
+    # Polygon has rebranded to Massive; keep function name for compatibility
+    url     = f"https://api.massive.com{path}"
     payload = {"apiKey": POLYGON_API_KEY}
     if params:
         payload.update(params)
@@ -242,4 +247,69 @@ def resolve_tradingview_symbol(ticker: str) -> str:
         "GS":  "NYSE:GS",   "C":   "NYSE:C",    "SPY": "AMEX:SPY",
         "QQQ": "NASDAQ:QQQ","BRK.B":"NYSE:BRK.B",
     }
-    return exchange_map.get(normalized, normalized)
+
+    if normalized in exchange_map:
+        return exchange_map[normalized]
+
+    try:
+        data = _polygon_request(f"/v3/reference/tickers/{normalized}")
+        exchange = data.get("results", {}).get("primary_exchange") or data.get("results", {}).get("market")
+        if isinstance(exchange, str):
+            exchange = exchange.strip().upper()
+            if exchange in {"XNAS", "NASDAQ"}:
+                return f"NASDAQ:{normalized}"
+            if exchange in {"XNYS", "NYSE"}:
+                return f"NYSE:{normalized}"
+            if exchange in {"XASE", "AMEX"}:
+                return f"AMEX:{normalized}"
+    except Exception:
+        pass
+
+    return normalized
+
+def fetch_polygon_news_sentiment(ticker: str, as_of_date, lookback_days: int = 7) -> dict:
+    """
+    Fetches recent news headlines from Polygon and computes three sentiment
+    features using VADER. Only uses articles published BEFORE as_of_date
+    to prevent look-ahead bias during training.
+
+    Returns a dict with:
+        news_sentiment_score     — mean compound score (-1.0 to +1.0)
+        news_volume_7d           — number of articles (clipped 0–20)
+        news_sentiment_momentum  — recent sentiment minus older sentiment
+    """
+    try:
+        end_str   = pd.Timestamp(as_of_date).strftime("%Y-%m-%dT%H:%M:%SZ")
+        start_str = (pd.Timestamp(as_of_date) - timedelta(days=lookback_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        data = _polygon_request(
+            "/v2/reference/news",
+            {
+                "ticker":           ticker,
+                "published_utc.gte": start_str,
+                "published_utc.lte": end_str,
+                "limit":            50,
+                "order":            "desc",
+                "sort":             "published_utc",
+            },
+        )
+        articles = data.get("results", []) if isinstance(data, dict) else []
+
+        if not articles:
+            return {"news_sentiment_score": 0.0, "news_volume_7d": 0.0, "news_sentiment_momentum": 0.0}
+
+        scores = [_VADER.polarity_scores(a.get("title", ""))["compound"] for a in articles]
+
+        # Momentum: first half of window vs second half
+        mid = max(1, len(scores) // 2)
+        recent_avg = float(np.mean(scores[:mid]))
+        older_avg  = float(np.mean(scores[mid:]))
+
+        return {
+            "news_sentiment_score":    float(np.mean(scores)),
+            "news_volume_7d":          float(np.clip(len(articles), 0, 20)) / 20.0,
+            "news_sentiment_momentum": float(np.clip(recent_avg - older_avg, -1.0, 1.0)),
+        }
+
+    except Exception:
+        return {"news_sentiment_score": 0.0, "news_volume_7d": 0.0, "news_sentiment_momentum": 0.0}

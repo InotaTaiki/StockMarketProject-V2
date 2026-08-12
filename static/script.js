@@ -268,7 +268,7 @@ function setFallbackValues() {
     document.getElementById('confidence').textContent = '—';
     document.getElementById('risk-level').textContent = '—';
     document.getElementById('hero-action').textContent = 'Could not load stock data';
-    document.getElementById('hero-advice').textContent = 'Check the ticker and try again.';
+    document.getElementById('hero-advice').textContent = 'Check the ticker and try again. For educational use only.';
 }
 
 function formatCurrency(value) {
@@ -357,8 +357,12 @@ function loadStockData() {
             document.getElementById('confidence').textContent     = data.confidence != null ? data.confidence : '—';
             document.getElementById('risk-level').textContent     = data.risk_level != null ? data.risk_level : '—';
             document.getElementById('recommendation').textContent = data.buy_recommendation ? `Recommendation: ${data.buy_recommendation}` : 'Recommendation: No data available.';
-            document.getElementById('hero-action').textContent    = isBuyOverview ? 'BUY this stock' : 'HOLD and watch the market';
-            document.getElementById('hero-advice').textContent    = data.buy_recommendation ? data.buy_recommendation : 'The tool is still learning. Try another ticker.';
+            document.getElementById('hero-action').textContent = isBuyOverview
+                ? 'Potential buy — outlook positive over next quarter'
+                : 'Hold — no strong quarterly signal detected';
+            document.getElementById('hero-advice').textContent = data.buy_probability != null
+                ? `Model confidence: ${data.buy_probability}% chance of 5%+ gain over ~3 months. For educational use only.`
+                : 'The tool is still learning. Try another ticker.';
             document.getElementById('simple-tip').textContent     = 'This tool is for learning and basic guidance only.';
 
             // Signal cards
@@ -409,6 +413,48 @@ function loadStockData() {
         .catch(err => {
             showInlineError(`Failed to load stock data: ${err.message}`);
             setFallbackValues();
+        });
+
+    // Fetch and render news in parallel with stock data
+    loadNews(ticker);
+}
+
+function loadNews(ticker) {
+    const newsList = document.getElementById('news-list');
+    const newsLabel = document.getElementById('news-ticker-label');
+    if (!newsList) return;
+
+    // Show loading state
+    newsList.innerHTML = '<p class="news-placeholder">Loading news…</p>';
+    if (newsLabel) newsLabel.textContent = ticker;
+
+    fetch(`/api/news?ticker=${ticker}`)
+        .then(res => res.json())
+        .then(data => {
+            if (data.error) {
+                newsList.innerHTML = `<p class="news-placeholder">Could not load news: ${data.error}</p>`;
+                return;
+            }
+            if (!data.articles || data.articles.length === 0) {
+                newsList.innerHTML = '<p class="news-placeholder">No recent news found for this ticker.</p>';
+                return;
+            }
+            newsList.innerHTML = data.articles.map(a => {
+                const date = a.published
+                    ? new Date(a.published).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+                    : '';
+                return `
+                <a class="news-item" href="${a.url}" target="_blank" rel="noopener noreferrer">
+                    <div class="news-item-body">
+                        <p class="news-title">${a.title}</p>
+                        <p class="news-meta">${a.publisher}${date ? ' · ' + date : ''}</p>
+                    </div>
+                    <i class="fas fa-external-link-alt news-link-icon"></i>
+                </a>`;
+            }).join('');
+        })
+        .catch(() => {
+            newsList.innerHTML = '<p class="news-placeholder">Could not load news right now.</p>';
         });
 }
 

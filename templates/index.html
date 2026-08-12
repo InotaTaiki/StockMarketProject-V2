@@ -143,6 +143,17 @@
 
     </div>
 
+    <!-- Latest news -->
+    <div class="card" id="news-card">
+        <div class="news-header">
+            <p class="section-label" style="margin-bottom: 0;">Latest news</p>
+            <span class="news-ticker-label" id="news-ticker-label"></span>
+        </div>
+        <div id="news-list">
+            <p class="news-placeholder">Search a ticker to see the latest news.</p>
+        </div>
+    </div>
+
     <!-- TradingView chart -->
     <div class="card">
         <p class="section-label" style="margin-bottom: 12px;">Price chart</p>
@@ -184,8 +195,14 @@
     </div>
 </div>
 
-<script src="/static/script.js?v=6" defer></script>
+<script src="/static/script.js?v=7" defer></script>
 <script type="text/javascript" src="https://s3.tradingview.com/tv.js" defer></script>
+
+<div class="financial-note" style="text-align:center; padding: 1rem 20px 2rem; color: var(--muted); font-size: 12px;">
+    ⚠ This dashboard is for <strong>educational purposes only</strong> and does not constitute financial advice.
+    Always consult a qualified financial advisor before making investment decisions.
+    Past signals do not guarantee future results.
+</div>
 
 </div><!-- /page-wrapper -->
 </body>

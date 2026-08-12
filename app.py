@@ -2,6 +2,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import os
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -17,10 +18,12 @@ import requests
 import uvicorn
 
 from data_sources import (
+    _polygon_request,
     fetch_polygon_financials,
     fetch_polygon_price_history,
     resolve_tradingview_symbol,
     fetch_sector_liability_threshold,
+    fetch_polygon_news_sentiment,
 )
 
 app = FastAPI()
@@ -30,9 +33,9 @@ templates = Jinja2Templates(directory="templates")
 # ── API key loaded from environment — never hardcoded ─────────────────────────
 POLYGON_API_KEY = os.getenv("POLYGON_API_KEY", "").strip()
 if not POLYGON_API_KEY:
-    raise EnvironmentError(
-        "POLYGON_API_KEY is not set. "
-        "Create a .env file with POLYGON_API_KEY=your_key and load it before starting."
+    print(
+        "WARNING: POLYGON_API_KEY is not set; live Polygon data will be unavailable. "
+        "The app will use local fallback data where possible."
     )
 
 MODEL_PATH       = Path("models/lightgbm_stock_signal.pkl")
@@ -143,18 +146,21 @@ def build_model_features(
     agg_data: Dict,
     quarterly_data: List[Dict],
     price_history: List[Dict],
+    sentiment: Dict = None,
 ) -> List[float]:
     """
-    Builds a 14-element feature vector identical in order and computation
+    Builds a 17-element feature vector identical in order and computation
     to train_model.py build_features(). Any change here must be mirrored there.
 
     Feature order:
         price_change_pct, return_1d, return_5d, return_10d,
         volatility_10d, volume_avg_10d, volume_anomaly_ratio,
         revenue_growth_qoq, asset_growth_qoq, liability_ratio,
-        cash_flow_to_assets, rsi_14, macd_hist, earnings_surprise
+        cash_flow_to_assets, rsi_14, macd_hist, earnings_surprise,
+        news_sentiment_score, news_volume_7d, news_sentiment_momentum
     """
     latest = quarterly_data[0] if quarterly_data else {}
+    sentiment = sentiment or {}
 
     # Fundamental features (fractions, clipped same as training)
     revenue_growth    = float(latest.get("revenue_growth_qoq") or 0.0)
@@ -170,7 +176,7 @@ def build_model_features(
     # Price history features
     ph_df = pd.DataFrame(price_history)
     if ph_df.empty or "c" not in ph_df.columns:
-        return [0.0] * 14
+        return [0.0] * 17
 
     closes  = ph_df["c"].astype(float).tolist()
     volumes = ph_df["v"].astype(float).tolist()
@@ -225,18 +231,33 @@ def build_model_features(
         rsi_14,
         macd_hist,
         earnings_surprise,
+        float(sentiment.get("news_sentiment_score",    0.0)),
+        float(sentiment.get("news_volume_7d",          0.0)),
+        float(sentiment.get("news_sentiment_momentum", 0.0)),
     ]
 
 
 # ── Model loaded once at startup ───────────────────────────────────────────────
 model = load_model()
+if model is None:
+    print("WARNING: model not found at startup; the app will use fallback logic until the model is trained.")
 
 
 # ── Core data fetch ────────────────────────────────────────────────────────────
 
 def fetch_stock_data(ticker: str) -> dict:
-    base_url = "https://api.polygon.io/v2"
+    # Polygon has rebranded to Massive; use Massive base URL
+    base_url = "https://api.massive.com/v2"
     result   = {}
+
+    if not isinstance(ticker, str):
+        return {"error": "Invalid ticker"}
+
+    normalized_ticker = ticker.strip().upper()
+    if len(normalized_ticker) > 10 or not re.fullmatch(r"[A-Z.\-]+", normalized_ticker):
+        return {"error": "Invalid ticker"}
+
+    ticker = normalized_ticker
 
     try:
         # Previous day aggregate
@@ -267,6 +288,9 @@ def fetch_stock_data(ticker: str) -> dict:
             vol_anomaly   = float(np.clip(vol_current / (vol_avg + 1), 0, 10))
         else:
             vol_anomaly = 1.0
+
+        # Fetch current sentiment — uses today's date as as_of_date
+        sentiment = fetch_polygon_news_sentiment(ticker, datetime.utcnow().date(), lookback_days=7)
 
         result["stock_name"]           = ticker
         result["chart_symbol"]         = resolve_tradingview_symbol(ticker)
@@ -357,7 +381,7 @@ def fetch_stock_data(ticker: str) -> dict:
 
         # ── ML path ───────────────────────────────────────────────────────
         if model is not None and quarterly_data:
-            feature_vector = build_model_features(agg_data, quarterly_data, price_history)
+            feature_vector = build_model_features(agg_data, quarterly_data, price_history, sentiment)
             try:
                 probability = float(model.predict_proba([feature_vector])[0, 1])
             except Exception:
@@ -372,8 +396,8 @@ def fetch_stock_data(ticker: str) -> dict:
                     "Moderate" if probability >= 0.55 else "Low"
                 )
                 result["risk_level"] = (
-                    "Low"    if probability >= 0.60 else
-                    "Medium" if probability >= 0.45 else "High"
+                    "Low"    if probability >= 0.65 else
+                    "Medium" if probability >= 0.50 else "High"
                 )
                 raw_gf = (revenue_growth_fraction * 10) + (asset_growth_fraction * 10)
                 result["growth_factor"] = round(max(0.0, min(10.0, raw_gf)), 1)
@@ -444,7 +468,9 @@ def fetch_stock_data(ticker: str) -> dict:
         local = load_local_price_data(ticker)
         if local is not None:
             return build_fallback_result(ticker, local)
-        result = {"error": str(e)}
+        result = {
+            "error": f"No data found for ticker {ticker}. It may be delisted or misspelled."
+        }
 
     return result
 
@@ -458,7 +484,35 @@ async def home(request: Request):
 
 @app.get("/api/data")
 async def get_data(ticker: str = Query(default="AAPL")):
-    return fetch_stock_data(ticker.upper())
+    normalized_ticker = (ticker or "").strip().upper()
+    if len(normalized_ticker) > 10 or not re.fullmatch(r"[A-Z.\-]+", normalized_ticker):
+        return {"error": "Invalid ticker"}
+    return fetch_stock_data(normalized_ticker)
+
+
+@app.get("/api/news")
+async def get_news(ticker: str = Query(default="AAPL")):
+    normalized = (ticker or "").strip().upper()
+    if len(normalized) > 10 or not re.fullmatch(r"[A-Z.\-]+", normalized):
+        return {"error": "Invalid ticker", "articles": []}
+    try:
+        data = _polygon_request(
+            "/v2/reference/news",
+            {"ticker": normalized, "limit": 5, "order": "desc", "sort": "published_utc"},
+        )
+        raw = data.get("results", []) if isinstance(data, dict) else []
+        articles = []
+        for item in raw:
+            articles.append({
+                "title":     item.get("title", ""),
+                "url":       item.get("article_url", ""),
+                "publisher": item.get("publisher", {}).get("name", ""),
+                "published": item.get("published_utc", ""),
+                "image":     item.get("image_url", ""),
+            })
+        return {"ticker": normalized, "articles": articles}
+    except Exception as e:
+        return {"error": str(e), "articles": []}
 
 
 if __name__ == "__main__":
