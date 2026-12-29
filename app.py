@@ -3,7 +3,7 @@ load_dotenv()
 
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -19,8 +19,8 @@ import uvicorn
 
 from data_sources import (
     _polygon_request,
-    fetch_polygon_financials,
     fetch_polygon_price_history,
+    fetch_yfinance_financials,
     resolve_tradingview_symbol,
     fetch_sector_liability_threshold,
     fetch_polygon_news_sentiment,
@@ -72,6 +72,44 @@ def fetch_price_history(ticker: str, days: int = 100) -> List[Dict]:
     return fetch_polygon_price_history(ticker, days=days)
 
 
+def build_yfinance_quarterly_data(financials: pd.DataFrame) -> List[Dict]:
+    """Convert yfinance's tidy statement rows to the app's quarterly-data shape."""
+    if financials.empty:
+        return []
+
+    def _value(row: pd.Series, column: str) -> float:
+        value = row.get(column)
+        return float(value) if pd.notna(value) else 0.0
+
+    ordered = financials.sort_values("date", ascending=False).head(4)
+    quarters = []
+    for _, row in ordered.iterrows():
+        quarters.append({
+            "period": pd.Timestamp(row["date"]).strftime("%Y-%m-%d"),
+            "revenue": _value(row, "revenue"),
+            "expenses": None,
+            "assets": _value(row, "assets"),
+            "liabilities": _value(row, "liabilities"),
+            "cash_flow_value": _value(row, "cash_flow"),
+            "revenue_growth_qoq": _value(row, "revenue_growth_qoq"),
+            "asset_growth_qoq": _value(row, "asset_growth_qoq"),
+            "net_income": _value(row, "net_income"),
+        })
+
+    if len(quarters) > 1:
+        latest_income = quarters[0]["net_income"]
+        prior_income = quarters[1]["net_income"]
+        quarters[0]["earnings_surprise"] = (
+            1.0 if latest_income > prior_income else
+            -1.0 if latest_income < prior_income else
+            0.0
+        )
+    elif quarters:
+        quarters[0]["earnings_surprise"] = 0.0
+
+    return quarters
+
+
 def load_local_price_data(ticker: str) -> Optional[pd.DataFrame]:
     if ticker == "AAPL" and DATA_PATH.exists():
         df = pd.read_csv(DATA_PATH, parse_dates=["Date"])
@@ -93,54 +131,60 @@ def build_fallback_result(ticker: str, df: pd.DataFrame) -> dict:
         return {
             'stock_name': ticker, 'current_price': 'N/A',
             'change': 0.0, 'change_percentage': 0.0, 'volume': 0,
-            'buy_signal': False, 'buy_recommendation': 'Hold',
+            'buy_signal': False, 'buy_recommendation': 'Neutral',
             'confidence': 'Low', 'risk_level': 'Medium', 'growth_factor': 0,
             'quarterly_data': [], 'revenue_growth': None, 'asset_growth': None,
-            'sell_signal': False, 'sell_recommendation': 'Hold',
+            'sell_signal': False, 'sell_recommendation': 'Normal',
             'sell_pressure': 0.0, 'sell_confidence': 'Low',
-            'liability_ratio': None, 'volume_anomaly_ratio': 1.0,
-            'earnings_surprise': 0.0,
+            'liability_ratio': None, 'liability_threshold': 0.60,
+            'volume_anomaly_ratio': 1.0, 'earnings_surprise': 0.0,
+            'indicator_mode': 'rule_based_indicators',
+            'price_source_label': 'Local fallback (no data)',
         }
 
     last       = df.iloc[-1]
     last_close = float(last['close'])
+    prev_close = float(df.iloc[-2]['close']) if len(df) >= 2 else last_close
     closes     = df['close'].tolist()
     volumes    = df['volume'].tolist() if 'volume' in df.columns else []
 
     ma20 = sum(closes[-20:]) / 20 if len(closes) >= 20 else last_close
     ma50 = sum(closes[-50:]) / 50 if len(closes) >= 50 else last_close
 
-    buy_signal  = ma20 > ma50 and last_close > ma50
-    sell_signal = ma20 < ma50
+    ma_uptrend = ma20 > ma50 and last_close > ma50
+    ma_downtrend = ma20 < ma50
 
     vol_avg   = sum(volumes[-10:]) / 10 if len(volumes) >= 10 else 1
     vol_ratio = float(np.clip(volumes[-1] / (vol_avg + 1), 0, 10)) if volumes else 1.0
 
     return {
-        'stock_name':          ticker,
-        'current_price':       round(last_close, 2),
-        'change':              round(last_close - float(df.iloc[-2]['close']), 2) if len(df) >= 2 else 0.0,
-        'change_percentage':   round(safe_pct(last_close, float(df.iloc[-2]['close'])) * 100, 2) if len(df) >= 2 else 0.0,
-        'volume':              int(last['volume']) if 'volume' in last and not pd.isna(last['volume']) else 0,
+        'stock_name':           ticker,
+        'current_price':        round(last_close, 2),
+        'change':               round(last_close - prev_close, 2) if len(df) >= 2 else 0.0,
+        'change_percentage':    round(safe_pct(last_close, prev_close) * 100, 2) if len(df) >= 2 else 0.0,
+        'volume':               int(last['volume']) if 'volume' in last and not pd.isna(last['volume']) else 0,
         'volume_anomaly_ratio': vol_ratio,
-        'quarterly_data':      [],
-        'revenue_growth':      None,
-        'asset_growth':        None,
-        'growth_factor':       0,
-        'buy_signal':          buy_signal,
-        'buy_recommendation':  'Buy' if buy_signal else 'Hold',
-        'confidence':          'Moderate' if buy_signal else 'Low',
-        'risk_level':          'Medium',
-        'sell_signal':         sell_signal,
-        'sell_recommendation': 'Sell' if sell_signal else 'Hold',
-        'sell_pressure':       7.0 if sell_signal else 2.0,
-        'sell_confidence':     'Moderate' if sell_signal else 'Low',
-        'liability_ratio':     None,
-        'earnings_surprise':   0.0,
+        'quarterly_data':       [],
+        'revenue_growth':       None,
+        'asset_growth':         None,
+        'growth_factor':        0,
+        'buy_signal':           ma_uptrend,
+        'buy_recommendation':   'Uptrend' if ma_uptrend else 'Neutral',
+        'confidence':           'Moderate' if ma_uptrend else 'Low',
+        'risk_level':           'Medium',
+        'sell_signal':          ma_downtrend,
+        'sell_recommendation':  'Downtrend' if ma_downtrend else 'Normal',
+        'sell_pressure':        7.0 if ma_downtrend else 2.0,
+        'sell_confidence':      'Moderate' if ma_downtrend else 'Low',
+        'liability_ratio':      None,
+        'liability_threshold':  0.60,
+        'earnings_surprise':    0.0,
+        'indicator_mode':       'rule_based_indicators',
+        'price_source_label':   'Local CSV fallback (non-live)',
     }
 
 
-# ── ML feature vector ──────────────────────────────────────────────────────────
+# ── Feature helper (retained for optional offline reference) ───────────────────
 
 def build_model_features(
     agg_data: Dict,
@@ -148,99 +192,89 @@ def build_model_features(
     price_history: List[Dict],
     sentiment: Dict = None,
 ) -> List[float]:
-    """
-    Builds a 17-element feature vector identical in order and computation
-    to train_model.py build_features(). Any change here must be mirrored there.
-
-    Feature order:
-        price_change_pct, return_1d, return_5d, return_10d,
-        volatility_10d, volume_avg_10d, volume_anomaly_ratio,
-        revenue_growth_qoq, asset_growth_qoq, liability_ratio,
-        cash_flow_to_assets, rsi_14, macd_hist, earnings_surprise,
-        news_sentiment_score, news_volume_7d, news_sentiment_momentum
-    """
+    """Build the 19 inference features in the same order as model training."""
     latest = quarterly_data[0] if quarterly_data else {}
     sentiment = sentiment or {}
 
-    # Fundamental features (fractions, clipped same as training)
-    revenue_growth    = float(latest.get("revenue_growth_qoq") or 0.0)
-    asset_growth      = float(latest.get("asset_growth_qoq")   or 0.0)
-    assets            = float(latest.get("assets")             or 0.0)
-    liabilities       = float(latest.get("liabilities")        or 0.0)
-    cash_flow_value   = float(latest.get("cash_flow_value")    or 0.0)
-    earnings_surprise = float(latest.get("earnings_surprise",    0.0))
+    revenue_growth = float(latest.get("revenue_growth_qoq") or 0.0)
+    asset_growth = float(latest.get("asset_growth_qoq") or 0.0)
+    assets = float(latest.get("assets") or 0.0)
+    liabilities = float(latest.get("liabilities") or 0.0)
+    cash_flow_value = float(latest.get("cash_flow_value") or 0.0)
+    earnings_surprise = float(latest.get("earnings_surprise", 0.0))
+    liability_ratio = liabilities / assets if assets else 0.0
+    cash_flow_to_assets = cash_flow_value / assets if assets else 0.0
 
-    liability_ratio    = (liabilities / assets)    if assets else 0.0
-    cash_flow_to_assets= (cash_flow_value / assets) if assets else 0.0
-
-    # Price history features
     ph_df = pd.DataFrame(price_history)
     if ph_df.empty or "c" not in ph_df.columns:
-        return [0.0] * 17
+        return [0.0] * 19
 
-    closes  = ph_df["c"].astype(float).tolist()
+    closes = ph_df["c"].astype(float).tolist()
     volumes = ph_df["v"].astype(float).tolist()
+    last_close = closes[-1] if closes else float(agg_data.get("c", 0.0))
+    prev_close_1d = closes[-2] if len(closes) >= 2 else last_close
+    close_5d = closes[-6] if len(closes) >= 6 else prev_close_1d
+    close_10d = closes[-11] if len(closes) >= 11 else prev_close_1d
 
-    last_close    = closes[-1]   if closes            else float(agg_data.get("c", 0.0))
-    prev_close_1d = closes[-2]   if len(closes) >= 2  else last_close
-    close_5d      = closes[-6]   if len(closes) >= 6  else prev_close_1d
-    close_10d     = closes[-11]  if len(closes) >= 11 else prev_close_1d
-
-    return_1d  = safe_pct(last_close, prev_close_1d)
-    return_5d  = safe_pct(last_close, close_5d)
+    return_1d = safe_pct(last_close, prev_close_1d)
+    return_5d = safe_pct(last_close, close_5d)
     return_10d = safe_pct(last_close, close_10d)
 
-    pct_changes    = [safe_pct(closes[i], closes[i - 1]) for i in range(1, len(closes))]
+    log_returns = np.log(ph_df["c"].astype(float).clip(lower=1e-9)).diff()
+    log_return_slope_5d = float(log_returns.tail(5).mean()) if len(log_returns.dropna()) >= 5 else 0.0
+    log_return_changes = log_returns.diff()
+    log_return_acceleration_5d = (
+        float(log_return_changes.tail(5).mean())
+        if len(log_return_changes.dropna()) >= 5 else 0.0
+    )
+
+    pct_changes = [safe_pct(closes[i], closes[i - 1]) for i in range(1, len(closes))]
     volatility_10d = float(pd.Series(pct_changes).tail(10).std()) if len(pct_changes) >= 10 else 0.0
-
-    volume_avg_10d      = float(pd.Series(volumes).tail(10).mean()) if len(volumes) >= 10 else 0.0
-    current_volume      = float(volumes[-1]) if volumes else 0.0
-    volume_anomaly_ratio= float(np.clip(current_volume / (volume_avg_10d + 1), 0, 10))
-
+    volume_avg_10d = float(pd.Series(volumes).tail(10).mean()) if len(volumes) >= 10 else 0.0
+    current_volume = float(volumes[-1]) if volumes else 0.0
+    volume_anomaly_ratio = float(np.clip(current_volume / (volume_avg_10d + 1), 0, 10))
     price_change_pct = safe_pct(float(agg_data.get("c", 0.0)), float(agg_data.get("o", 0.0)))
 
-    # RSI — Wilder's EWM (alpha=1/14), identical to train_model.py _wilder_rsi
-    delta    = ph_df["c"].diff()
-    gain     = delta.clip(lower=0)
-    loss     = -delta.clip(upper=0)
+    delta = ph_df["c"].diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
     avg_gain = gain.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
     avg_loss = loss.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
-    rs       = avg_gain / (avg_loss + 1e-9)
+    rs = avg_gain / (avg_loss + 1e-9)
     rsi_series = 100 - (100 / (1 + rs))
     rsi_14 = float(rsi_series.iloc[-1]) if not pd.isna(rsi_series.iloc[-1]) else 50.0
 
-    # MACD — single ticker so no groupby needed
-    ema12       = ph_df["c"].ewm(span=12, adjust=False).mean()
-    ema26       = ph_df["c"].ewm(span=26, adjust=False).mean()
-    macd_line   = ema12 - ema26
+    ema12 = ph_df["c"].ewm(span=12, adjust=False).mean()
+    ema26 = ph_df["c"].ewm(span=26, adjust=False).mean()
+    macd_line = ema12 - ema26
     macd_signal = macd_line.ewm(span=9, adjust=False).mean()
-    macd_hist   = float((macd_line - macd_signal).iloc[-1]) if len(macd_line) > 0 else 0.0
+    macd_hist = float((macd_line - macd_signal).iloc[-1]) if len(macd_line) > 0 else 0.0
 
     return [
         price_change_pct,
         return_1d,
         return_5d,
         return_10d,
+        log_return_slope_5d,
+        log_return_acceleration_5d,
         volatility_10d,
         volume_avg_10d,
         volume_anomaly_ratio,
-        float(np.clip(revenue_growth,     -2.0, 2.0)),
-        float(np.clip(asset_growth,       -2.0, 2.0)),
-        float(np.clip(liability_ratio,     0.0, 5.0)),
-        float(np.clip(cash_flow_to_assets,-5.0, 5.0)),
+        float(np.clip(revenue_growth, -2.0, 2.0)),
+        float(np.clip(asset_growth, -2.0, 2.0)),
+        float(np.clip(liability_ratio, 0.0, 5.0)),
+        float(np.clip(cash_flow_to_assets, -5.0, 5.0)),
         rsi_14,
         macd_hist,
         earnings_surprise,
-        float(sentiment.get("news_sentiment_score",    0.0)),
-        float(sentiment.get("news_volume_7d",          0.0)),
+        float(sentiment.get("news_sentiment_score", 0.0)),
+        float(sentiment.get("news_volume_7d", 0.0)),
         float(sentiment.get("news_sentiment_momentum", 0.0)),
     ]
 
 
-# ── Model loaded once at startup ───────────────────────────────────────────────
-model = load_model()
-if model is None:
-    print("WARNING: model not found at startup; the app will use fallback logic until the model is trained.")
+# Keep model artifact present on disk without using unverified ML probabilities for live calls
+_ = load_model()
 
 
 # ── Core data fetch ────────────────────────────────────────────────────────────
@@ -279,7 +313,7 @@ def fetch_stock_data(ticker: str) -> dict:
         # Price history (100 days to guarantee MA50 always has enough bars)
         price_history = fetch_price_history(ticker, days=100)
 
-        # Compute volume anomaly here so it's available for result dict
+        # Compute volume anomaly and prior-close delta from price history when available
         ph_df_vol = pd.DataFrame(price_history)
         if not ph_df_vol.empty and "v" in ph_df_vol.columns:
             vols          = ph_df_vol["v"].astype(float).tolist()
@@ -289,182 +323,122 @@ def fetch_stock_data(ticker: str) -> dict:
         else:
             vol_anomaly = 1.0
 
-        # Fetch current sentiment — uses today's date as as_of_date
-        sentiment = fetch_polygon_news_sentiment(ticker, datetime.utcnow().date(), lookback_days=7)
+        current_close = float(agg_data.get("c") or 0.0)
+        session_open = float(agg_data.get("o") or 0.0)
+        prior_close: Optional[float] = None
+        if not ph_df_vol.empty and "c" in ph_df_vol.columns:
+            closes_series = pd.to_numeric(ph_df_vol["c"], errors="coerce").dropna()
+            if len(closes_series) >= 2:
+                if abs(float(closes_series.iloc[-1]) - current_close) < 1e-6:
+                    prior_close = float(closes_series.iloc[-2])
+                else:
+                    prior_close = float(closes_series.iloc[-1])
+
+        if prior_close and prior_close != 0.0:
+            delta_val = round(current_close - prior_close, 2)
+            delta_pct = round(safe_pct(current_close, prior_close) * 100, 2)
+        else:
+            delta_val = round(current_close - session_open, 2)
+            delta_pct = round(safe_pct(current_close, session_open) * 100, 2)
+
+        # Fetch current sentiment for reference — uses UTC date as as_of_date
+        sentiment = fetch_polygon_news_sentiment(ticker, datetime.now(timezone.utc).date(), lookback_days=7)
 
         result["stock_name"]           = ticker
         result["chart_symbol"]         = resolve_tradingview_symbol(ticker)
-        result["current_price"]        = agg_data.get("c", 0.0)
-        result["change"]               = round(agg_data.get("c", 0.0) - agg_data.get("o", 0.0), 2)
-        result["change_percentage"]    = round(safe_pct(agg_data.get("c", 0.0), agg_data.get("o", 0.0)) * 100, 2)
+        result["current_price"]        = current_close
+        result["change"]               = delta_val
+        result["change_percentage"]    = delta_pct
         result["volume"]               = agg_data.get("v", 0)
         result["volume_anomaly_ratio"] = vol_anomaly
+        result["price_source_label"]   = "Previous session close (Polygon /prev)"
 
-        # Financials
-        financial_results      = fetch_polygon_financials(ticker, limit=4)
-        quarterly_data         = []
-        revenue_growth_fraction= 0.0
-        asset_growth_fraction  = 0.0
-
-        for i, quarter in enumerate(financial_results):
-            financials  = quarter.get("financials", {})
-            income      = financials.get("income_statement", {})
-            balance     = financials.get("balance_sheet", {})
-            cf_stmt     = financials.get("cash_flow_statement", {})
-
-            def _get(d, key):
-                v = d.get(key)
-                return v.get("value") if isinstance(v, dict) else v
-
-            revenue    = _get(income,   "revenues")
-            expenses   = _get(income,   "operating_expenses")
-            assets     = _get(balance,  "assets")
-            liabilities= _get(balance,  "liabilities")
-            period     = (
-                quarter.get("filing_date")
-                or quarter.get("report_period")
-                or f"Q{quarter.get('fiscal_period','')} {quarter.get('fiscal_year','')}"
-            )
-            cf_val = decode_value(
-                cf_stmt.get("cash_flow")
-                or cf_stmt.get("net_cash_flow")
-                or cf_stmt.get("net_cash_from_operating_activities")
-            )
-
-            quarter_data = {
-                "period": period, "revenue": revenue, "expenses": expenses,
-                "assets": assets, "liabilities": liabilities,
-                "cash_flow_value": cf_val,
-                "revenue_growth_qoq": 0.0, "asset_growth_qoq": 0.0,
-                "net_income": decode_value(_get(income, "net_income_loss") or _get(income, "net_income")),
+        # Use yfinance fundamentals; Massive statements require a paid data entitlement.
+        quarterly_data = build_yfinance_quarterly_data(fetch_yfinance_financials(ticker))
+        latest_quarter = quarterly_data[0] if quarterly_data else {}
+        revenue_growth_fraction = latest_quarter.get("revenue_growth_qoq", 0.0)
+        asset_growth_fraction = latest_quarter.get("asset_growth_qoq", 0.0)
+        if latest_quarter:
+            result["income_data"] = {
+                "revenues": {"value": latest_quarter["revenue"]},
+                "net_income_loss": {"value": latest_quarter["net_income"]},
             }
-            quarterly_data.append(quarter_data)
-
-            if i == 0:
-                result["income_data"]    = income
-                result["balance_sheet"]  = balance
-                result["cash_flow"]      = cf_stmt
-                result["cash_flow_value"]= cf_val
-
-            if i > 0 and all(isinstance(v, (int, float)) for v in [
-                quarterly_data[i - 1].get("revenue"), quarter_data.get("revenue"),
-                quarterly_data[i - 1].get("assets"),  quarter_data.get("assets"),
-            ]):
-                newer_rev = quarterly_data[i - 1]["revenue"]
-                older_rev = quarter_data["revenue"]
-                newer_ast = quarterly_data[i - 1]["assets"]
-                older_ast = quarter_data["assets"]
-
-                if older_rev and newer_rev:
-                    revenue_growth_fraction = (newer_rev - older_rev) / abs(older_rev)
-                if older_ast and newer_ast:
-                    asset_growth_fraction   = (newer_ast - older_ast) / abs(older_ast)
-
-        if quarterly_data:
-            # Store computed growth back so build_model_features reads real values
-            quarterly_data[0]["revenue_growth_qoq"] = revenue_growth_fraction
-            quarterly_data[0]["asset_growth_qoq"]   = asset_growth_fraction
-
-            # Earnings surprise: did most recent quarter beat the prior one?
-            ni = [q.get("net_income") for q in quarterly_data[:2] if q.get("net_income") is not None]
-            quarterly_data[0]["earnings_surprise"] = (
-                1.0 if len(ni) == 2 and ni[0] > ni[1] else
-               -1.0 if len(ni) == 2 and ni[0] < ni[1] else
-                0.0
-            )
+            result["balance_sheet"] = {
+                "assets": {"value": latest_quarter["assets"]},
+                "liabilities": {"value": latest_quarter["liabilities"]},
+            }
+            result["cash_flow_value"] = latest_quarter["cash_flow_value"]
+            result["cash_flow"] = {
+                "net_cash_flow": {"value": latest_quarter["cash_flow_value"]},
+            }
 
         result["quarterly_data"]  = quarterly_data
         result["revenue_growth"]  = round(revenue_growth_fraction * 100, 2)
         result["asset_growth"]    = round(asset_growth_fraction   * 100, 2)
         result["buy_probability"] = None
         result["model_used"]      = False
+        result["indicator_mode"]  = "rule_based_indicators"
+        result["news_sentiment"]  = sentiment
 
-        # ── ML path ───────────────────────────────────────────────────────
-        if model is not None and quarterly_data:
-            feature_vector = build_model_features(agg_data, quarterly_data, price_history, sentiment)
-            try:
-                probability = float(model.predict_proba([feature_vector])[0, 1])
-            except Exception:
-                probability = None
+        # ── Objective Trend & Fundamental Check (MA crossover + QoQ growth) ─
+        closes = [bar.get("c", 0.0) for bar in price_history if bar.get("c")]
+        ma20 = sum(closes[-20:]) / 20 if len(closes) >= 20 else None
+        ma50 = sum(closes[-50:]) / 50 if len(closes) >= 50 else None
 
-            if probability is not None:
-                result["buy_probability"]    = round(probability * 100, 1)
-                result["buy_signal"]         = probability >= 0.55
-                result["buy_recommendation"] = "Buy" if result["buy_signal"] else "Hold"
-                result["confidence"]         = (
-                    "High"     if probability >= 0.70 else
-                    "Moderate" if probability >= 0.55 else "Low"
-                )
-                result["risk_level"] = (
-                    "Low"    if probability >= 0.65 else
-                    "Medium" if probability >= 0.50 else "High"
-                )
-                raw_gf = (revenue_growth_fraction * 10) + (asset_growth_fraction * 10)
-                result["growth_factor"] = round(max(0.0, min(10.0, raw_gf)), 1)
-                result["model_used"]    = True
+        ma_crossover   = ma20 is not None and ma50 is not None and ma20 > ma50
+        fundamental_ok = revenue_growth_fraction > 0 and asset_growth_fraction > 0
+        trend_aligned  = ma_crossover and fundamental_ok
+        growth_factor  = round(
+            max(0.0, min(10.0,
+                (revenue_growth_fraction * 5) + (asset_growth_fraction * 5)
+            )), 1
+        )
 
-        # ── Fallback buy signal (MA crossover + fundamentals) ─────────────
-        if not result["model_used"]:
-            closes = [bar.get("c", 0.0) for bar in price_history if bar.get("c")]
-            ma20 = sum(closes[-20:]) / 20 if len(closes) >= 20 else None
-            ma50 = sum(closes[-50:]) / 50 if len(closes) >= 50 else None
+        result["buy_signal"]         = trend_aligned
+        result["buy_recommendation"] = "Uptrend" if trend_aligned else "Mixed / Neutral"
+        result["confidence"]         = (
+            "Strong"   if trend_aligned and growth_factor >= 7 else
+            "Moderate" if trend_aligned else "Low"
+        )
+        result["risk_level"]   = (
+            "Lower"    if trend_aligned and growth_factor >= 7 else
+            "Moderate" if trend_aligned else "Elevated"
+        )
+        result["growth_factor"] = growth_factor
 
-            ma_crossover   = ma20 is not None and ma50 is not None and ma20 > ma50
-            fundamental_ok = revenue_growth_fraction > 0 and asset_growth_fraction > 0
-            buy_signal     = ma_crossover and fundamental_ok
-            growth_factor  = round(
-                max(0.0, min(10.0,
-                    (revenue_growth_fraction * 5) + (asset_growth_fraction * 5)
-                )), 1
-            )
-
-            result["buy_signal"]         = buy_signal
-            result["buy_recommendation"] = "Buy" if buy_signal else "Hold"
-            result["confidence"]         = (
-                "High"     if buy_signal and growth_factor >= 7 else
-                "Moderate" if buy_signal else "Low"
-            )
-            result["risk_level"]   = (
-                "Low"    if buy_signal and growth_factor >= 7 else
-                "Medium" if buy_signal else "High"
-            )
-            result["growth_factor"] = growth_factor
-
-        # ── Sell signal (death cross + fundamental pressure) ──────────────
-        closes_all = [bar.get("c", 0.0) for bar in price_history if bar.get("c")]
-        ma20_s = sum(closes_all[-20:]) / 20 if len(closes_all) >= 20 else None
-        ma50_s = sum(closes_all[-50:]) / 50 if len(closes_all) >= 50 else None
-        death_cross  = ma20_s is not None and ma50_s is not None and ma20_s < ma50_s
-        sell_pressure= 0.0
+        # ── Downward Pressure Check (MA cross + QoQ contraction + leverage) ─
+        death_cross   = ma20 is not None and ma50 is not None and ma20 < ma50
+        sell_pressure = 0.0
 
         if revenue_growth_fraction < 0:          sell_pressure += 4.0
         if asset_growth_fraction   < 0:          sell_pressure += 2.0
         if result["change_percentage"] < -2:     sell_pressure += 2.0
         if death_cross:                          sell_pressure += 3.0
 
-        latest_q    = quarterly_data[0] if quarterly_data else {}
-        lat_assets  = latest_q.get("assets")
-        lat_liab    = latest_q.get("liabilities")
+        latest_q        = quarterly_data[0] if quarterly_data else {}
+        lat_assets      = latest_q.get("assets")
+        lat_liab        = latest_q.get("liabilities")
         liability_ratio = None
+        liab_threshold  = fetch_sector_liability_threshold(ticker)
         if lat_assets and lat_liab and lat_assets > 0:
-            liability_ratio     = lat_liab / lat_assets
-            liab_threshold      = fetch_sector_liability_threshold(ticker)
+            liability_ratio = lat_liab / lat_assets
             if liability_ratio > liab_threshold:
-                sell_pressure  += 2.0
+                sell_pressure += 2.0
 
-        sell_pressure = round(min(10.0, sell_pressure), 1)
-        # Death cross alone during consolidation shouldn't fire — require at least one other signal
-        result["sell_signal"]         = sell_pressure >= 5.0 or (death_cross and sell_pressure >= 2.0)
-        result["sell_recommendation"] = "Sell" if result["sell_signal"] else "Hold"
+        sell_pressure     = round(min(10.0, sell_pressure), 1)
+        pressure_elevated = sell_pressure >= 5.0
+        result["sell_signal"]         = pressure_elevated
+        result["sell_recommendation"] = "Elevated Pressure" if pressure_elevated else "Normal"
         result["sell_pressure"]       = sell_pressure
         result["sell_confidence"]     = (
             "High"     if sell_pressure >= 7.0 else
             "Moderate" if sell_pressure >= 5.0 else "Low"
         )
-        result["liability_ratio"]   = round(liability_ratio, 2) if liability_ratio is not None else None
-        result["earnings_surprise"] = quarterly_data[0].get("earnings_surprise", 0.0) if quarterly_data else 0.0
+        result["liability_ratio"]     = round(liability_ratio, 2) if liability_ratio is not None else None
+        result["liability_threshold"] = liab_threshold
+        result["earnings_surprise"]   = quarterly_data[0].get("earnings_surprise", 0.0) if quarterly_data else 0.0
 
-    except Exception as e:
+    except Exception:
         local = load_local_price_data(ticker)
         if local is not None:
             return build_fallback_result(ticker, local)

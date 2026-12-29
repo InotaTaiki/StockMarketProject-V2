@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>Stock Dashboard</title>
+    <title>Stock Indicator Dashboard</title>
     <link rel="stylesheet" href="/static/style.css?v=7">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 </head>
@@ -31,12 +31,12 @@
 
 <!-- Intro card (shown before any search) -->
 <div class="intro-card" id="intro-card">
-    <h2>Beginner stock dashboard</h2>
-    <p>Enter a ticker symbol and get a plain-language recommendation. Designed for people new to stocks.</p>
+    <h2>Stock indicator &amp; fundamentals viewer</h2>
+    <p>Enter a ticker symbol to inspect moving-average trend checks, quarterly growth metrics, recent news, and charts. Designed as an educational indicator view rather than a return forecast.</p>
     <ul>
         <li><span class="step">1.</span> Type a ticker like AAPL</li>
-        <li><span class="step">2.</span> Read the simple recommendation</li>
-        <li><span class="step">3.</span> Save stocks with bookmarks</li>
+        <li><span class="step">2.</span> Review trend, growth, and pressure indicators</li>
+        <li><span class="step">3.</span> Save tickers with bookmarks</li>
     </ul>
 </div>
 
@@ -50,6 +50,7 @@
             </button>
         </div>
         <p id="recommendation" class="hero-sub"></p>
+        <p id="price-source-note" class="hero-sub"></p>
     </div>
     <div class="hero-right">
         <div class="hero-price">$<span id="current-price">—</span></div>
@@ -81,44 +82,44 @@
 
 <main class="main">
 
-    <!-- Quick recommendation -->
+    <!-- Indicator summary -->
     <div class="card reco-card">
         <div class="reco-header">
-            <span class="section-label">Quick recommendation</span>
+            <span class="section-label">Indicator summary</span>
             <span class="badge" id="buy-signal">—</span>
         </div>
-        <p class="reco-action" id="hero-action">Search a ticker to see a recommendation</p>
-        <p class="reco-advice" id="hero-advice">The dashboard will give a clear suggestion for beginners.</p>
+        <p class="reco-action" id="hero-action">Search a ticker to inspect indicators</p>
+        <p class="reco-advice" id="hero-advice">Displays rule-based trend and quarterly fundamental checks for educational study.</p>
         <div class="reco-row">
             <div class="reco-stat">
-                <span class="reco-stat-label">Confidence</span>
+                <span class="reco-stat-label">Alignment</span>
                 <span class="reco-stat-val" id="confidence">—</span>
             </div>
             <div class="reco-stat">
-                <span class="reco-stat-label">Risk level</span>
+                <span class="reco-stat-label">Volatility / Risk tag</span>
                 <span class="reco-stat-val" id="risk-level">—</span>
             </div>
         </div>
-        <p class="simple-tip" id="simple-tip">Use bookmarks to save stocks you want to follow.</p>
+        <p class="simple-tip" id="simple-tip">Rule-based indicators describe observed data; they do not predict future stock returns.</p>
     </div>
 
-    <!-- Signal cards -->
+    <!-- Indicator cards -->
     <div class="signals-row">
 
         <div class="card signal-card" id="buy-signal-card">
             <div class="sig-top">
                 <div class="signal-badge" id="buy-signal-badge">—</div>
                 <div class="sig-meta">
-                    <p class="sig-title">Buy signal analysis</p>
-                    <p class="sig-sub">Confidence: <span id="buy-confidence-detail">—</span> · Growth <span id="buy-growth-factor-detail">—</span>/10</p>
+                    <p class="sig-title">Trend &amp; growth checks</p>
+                    <p class="sig-sub">Alignment: <span id="buy-confidence-detail">—</span> · Growth <span id="buy-growth-factor-detail">—</span>/10</p>
                 </div>
             </div>
             <div class="pressure-bar-wrap">
                 <div class="pressure-bar buy-bar" id="buy-pressure-bar"></div>
             </div>
             <div class="sig-detail-rows">
-                <div class="sig-row"><span>Buy recommendation</span><strong id="buy-recommendation-detail">—</strong></div>
-                <div class="sig-row"><span>Risk level</span><strong id="buy-risk-level-detail">—</strong></div>
+                <div class="sig-row"><span>Trend status</span><strong id="buy-recommendation-detail">—</strong></div>
+                <div class="sig-row"><span>Risk tag</span><strong id="buy-risk-level-detail">—</strong></div>
             </div>
             <div class="signal-factors" id="buy-factors"></div>
         </div>
@@ -127,16 +128,16 @@
             <div class="sig-top">
                 <div class="signal-badge sell-badge" id="sell-signal-badge">—</div>
                 <div class="sig-meta">
-                    <p class="sig-title">Sell signal analysis</p>
-                    <p class="sig-sub">Pressure: <span id="sell-pressure">—</span>/10 · Ratio <span id="liability-ratio">—</span></p>
+                    <p class="sig-title">Downward pressure checks</p>
+                    <p class="sig-sub">Pressure: <span id="sell-pressure">—</span>/10 · Liability ratio <span id="liability-ratio">—</span></p>
                 </div>
             </div>
             <div class="pressure-bar-wrap sell-track">
                 <div class="pressure-bar sell-bar" id="sell-pressure-bar"></div>
             </div>
             <div class="sig-detail-rows">
-                <div class="sig-row"><span>Sell recommendation</span><strong id="sell-recommendation">—</strong></div>
-                <div class="sig-row"><span>Sell confidence</span><strong id="sell-confidence">—</strong></div>
+                <div class="sig-row"><span>Pressure status</span><strong id="sell-recommendation">—</strong></div>
+                <div class="sig-row"><span>Pressure level</span><strong id="sell-confidence">—</strong></div>
             </div>
             <div class="signal-factors" id="sell-factors"></div>
         </div>
@@ -170,7 +171,7 @@
             <div class="fin-row"><span>Asset growth (QoQ)</span><strong id="asset-growth-detail">—%</strong></div>
             <div class="fin-row"><span>Growth factor</span><strong id="growth-factor-detail">— / 10</strong></div>
         </div>
-        <p class="financial-note">A quick overview of company health based on recent quarterly data.</p>
+        <p class="financial-note">A quick overview of company health based on recent quarterly data (statement dates are normalized to YYYY-MM-DD).</p>
     </div>
 
 </main>
@@ -199,9 +200,8 @@
 <script type="text/javascript" src="https://s3.tradingview.com/tv.js" defer></script>
 
 <div class="financial-note" style="text-align:center; padding: 1rem 20px 2rem; color: var(--muted); font-size: 12px;">
-    ⚠ This dashboard is for <strong>educational purposes only</strong> and does not constitute financial advice.
-    Always consult a qualified financial advisor before making investment decisions.
-    Past signals do not guarantee future results.
+    ⚠ This dashboard is for <strong>educational purposes only</strong> and does not constitute financial or investment advice.
+    Walk-forward validation showed no reliable out-of-sample predictive edge, so indicators are shown strictly for descriptive study.
 </div>
 
 </div><!-- /page-wrapper -->

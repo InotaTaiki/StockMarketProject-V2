@@ -62,23 +62,21 @@ function toggleBookmark() {
     renderBookmarks();
 }
 
-function normalizeBuySignal(value, recommendation, probability) {
+function normalizeTrendIndicator(value, recommendation) {
     if (value === true || value === 'true' || value === 'True' || value === 1 || value === '1') return true;
     if (value === false || value === 'false' || value === 'False' || value === 0 || value === '0') return false;
     if (typeof recommendation === 'string') {
-        return recommendation.toLowerCase().includes('buy');
-    }
-    if (typeof probability === 'number') {
-        return probability >= 55;
+        const lower = recommendation.toLowerCase();
+        return lower.includes('uptrend') || lower.includes('buy');
     }
     return null;
 }
 
-function getBuySignalText(data) {
+function getTrendBadgeText(data) {
     if (data == null) return 'N/A';
-    const signal = normalizeBuySignal(data.buy_signal, data.buy_recommendation, data.buy_probability);
-    if (signal === true) return 'Yes';
-    if (signal === false) return 'No';
+    const aligned = normalizeTrendIndicator(data.buy_signal, data.buy_recommendation);
+    if (aligned === true) return 'UPTREND';
+    if (aligned === false) return 'NEUTRAL';
     return 'N/A';
 }
 
@@ -134,28 +132,24 @@ function resolveTradingViewSymbol(ticker) {
     return exchangeMap[normalized] || normalized;
 }
 
-// ── Buy Signal UI Renderer ───────────────────────────────────────────────────
+// ── Trend & Growth Indicator Renderer ────────────────────────────────────────
 function renderBuySignal(data) {
-    const isBuy = normalizeBuySignal(data.buy_signal, data.buy_recommendation, data.buy_probability) === true;
+    const isUptrend = normalizeTrendIndicator(data.buy_signal, data.buy_recommendation) === true;
     const growthFactor = data.growth_factor ?? 0;
     const card = document.getElementById('buy-signal-card');
 
-    // Badge
     const badge = document.getElementById('buy-signal-badge');
-    badge.textContent = isBuy ? 'BUY' : 'HOLD';
-    badge.className = 'signal-badge ' + (isBuy ? 'badge-buy' : 'badge-hold');
+    badge.textContent = isUptrend ? 'UPTREND' : 'NEUTRAL';
+    badge.className = 'signal-badge ' + (isUptrend ? 'badge-buy' : 'badge-hold');
 
-    // Card border colour
     card.classList.remove('card-buy', 'card-hold');
-    card.classList.add(isBuy ? 'card-buy' : 'card-hold');
+    card.classList.add(isUptrend ? 'card-buy' : 'card-hold');
 
-    // Text fields
     document.getElementById('buy-recommendation-detail').textContent = data.buy_recommendation ?? '—';
     document.getElementById('buy-confidence-detail').textContent     = data.confidence         ?? '—';
     document.getElementById('buy-growth-factor-detail').textContent  = growthFactor;
     document.getElementById('buy-risk-level-detail').textContent     = data.risk_level         ?? '—';
 
-    // Growth factor bar (0–10 → 0–100%)
     const bar = document.getElementById('buy-pressure-bar');
     const pct = Math.min(100, growthFactor * 10);
     bar.style.width = pct + '%';
@@ -163,27 +157,26 @@ function renderBuySignal(data) {
                                : growthFactor >= 5 ? '#42a5f5'
                                : '#90caf9';
 
-    // Buy factor breakdown
     const factors = document.getElementById('buy-factors');
     const lines = [];
     if (data.revenue_growth != null && data.revenue_growth > 0)
-        lines.push(`✓ Revenue grew ${data.revenue_growth.toFixed(1)}% QoQ`);
+        lines.push(`✓ Revenue grew ${data.revenue_growth.toFixed(2)}% QoQ`);
     if (data.asset_growth != null && data.asset_growth > 0)
-        lines.push(`✓ Assets grew ${data.asset_growth.toFixed(1)}% QoQ`);
+        lines.push(`✓ Assets grew ${data.asset_growth.toFixed(2)}% QoQ`);
     if (data.earnings_surprise === 1.0)
-        lines.push(`✓ Earnings beat last quarter`);
+        lines.push(`✓ Net income increased vs. prior quarter`);
     if (data.volume_anomaly_ratio != null && data.volume_anomaly_ratio > 1.5)
-        lines.push(`✓ Unusual volume (${data.volume_anomaly_ratio.toFixed(1)}× average) — heightened interest`);
+        lines.push(`✓ Volume ${data.volume_anomaly_ratio.toFixed(1)}× recent 10-bar average`);
     if (data.change_percentage > 1)
-        lines.push(`✓ Price up ${data.change_percentage.toFixed(2)}% today`);
+        lines.push(`✓ Delta +${data.change_percentage.toFixed(2)}% vs. prior close`);
     if (data.revenue_growth != null && data.revenue_growth <= 0)
-        lines.push(`✗ Revenue flat or declining (${data.revenue_growth.toFixed(1)}% QoQ)`);
+        lines.push(`✗ Revenue flat or lower (${data.revenue_growth.toFixed(2)}% QoQ)`);
     if (data.asset_growth != null && data.asset_growth <= 0)
-        lines.push(`✗ Assets flat or declining (${data.asset_growth.toFixed(1)}% QoQ)`);
+        lines.push(`✗ Assets flat or lower (${data.asset_growth.toFixed(2)}% QoQ)`);
     if (data.earnings_surprise === -1.0)
-        lines.push(`✗ Earnings missed last quarter`);
+        lines.push(`✗ Net income lower vs. prior quarter`);
     if (lines.length === 0)
-        lines.push('— Insufficient data to evaluate buy triggers');
+        lines.push('— Insufficient data to evaluate trend and growth checks');
 
     factors.innerHTML = lines.map(l => {
         const cls = l.startsWith('✓') ? 'factor-positive'
@@ -193,53 +186,50 @@ function renderBuySignal(data) {
     }).join('');
 }
 
-// ── Sell Signal UI Renderer ──────────────────────────────────────────────────
+// ── Downward Pressure Indicator Renderer ─────────────────────────────────────
 function renderSellSignal(data) {
-    const isSell = data.sell_signal;
-    const pressure = data.sell_pressure ?? 0;
+    const isElevated = Boolean(data.sell_signal);
+    const pressure = Number(data.sell_pressure ?? 0).toFixed(1);
+    const liabFormatted = data.liability_ratio != null ? Number(data.liability_ratio).toFixed(2) : '—';
+    const liabThreshold = data.liability_threshold != null ? Number(data.liability_threshold) : 0.6;
     const card = document.getElementById('sell-signal-card');
 
-    // Badge
     const badge = document.getElementById('sell-signal-badge');
-    badge.textContent = isSell ? 'SELL' : 'HOLD';
-    badge.className = 'signal-badge ' + (isSell ? 'badge-sell' : 'badge-hold');
+    badge.textContent = isElevated ? 'PRESSURE' : 'NORMAL';
+    badge.className = 'signal-badge ' + (isElevated ? 'badge-sell' : 'badge-hold');
 
-    // Card border colour
     card.classList.remove('card-sell', 'card-hold');
-    card.classList.add(isSell ? 'card-sell' : 'card-hold');
+    card.classList.add(isElevated ? 'card-sell' : 'card-hold');
 
-    // Text fields
     document.getElementById('sell-recommendation').textContent = data.sell_recommendation ?? '—';
     document.getElementById('sell-confidence').textContent     = data.sell_confidence     ?? '—';
     document.getElementById('sell-pressure').textContent       = pressure;
-    document.getElementById('liability-ratio').textContent     =
-        data.liability_ratio != null ? data.liability_ratio : '—';
+    document.getElementById('liability-ratio').textContent     = liabFormatted;
 
-    // Sell pressure bar (0–10 → 0–100%)
     const bar = document.getElementById('sell-pressure-bar');
-    const pct = Math.min(100, pressure * 10);
+    const numericPressure = Number(data.sell_pressure ?? 0);
+    const pct = Math.min(100, numericPressure * 10);
     bar.style.width = pct + '%';
-    bar.style.backgroundColor = pressure >= 7 ? '#e53935'
-                               : pressure >= 5 ? '#fb8c00'
+    bar.style.backgroundColor = numericPressure >= 7 ? '#e53935'
+                               : numericPressure >= 5 ? '#fb8c00'
                                : '#43a047';
 
-    // Sell factor breakdown
     const factors = document.getElementById('sell-factors');
     const lines = [];
     if (data.revenue_growth != null && data.revenue_growth < 0)
-        lines.push(`⚠ Revenue declined ${Math.abs(data.revenue_growth).toFixed(1)}% QoQ`);
+        lines.push(`⚠ Revenue lower by ${Math.abs(data.revenue_growth).toFixed(2)}% QoQ`);
     if (data.asset_growth != null && data.asset_growth < 0)
-        lines.push(`⚠ Assets shrank ${Math.abs(data.asset_growth).toFixed(1)}% QoQ`);
+        lines.push(`⚠ Assets lower by ${Math.abs(data.asset_growth).toFixed(2)}% QoQ`);
     if (data.earnings_surprise === -1.0)
-        lines.push(`⚠ Earnings missed last quarter`);
+        lines.push(`⚠ Net income lower vs. prior quarter`);
     if (data.change_percentage < -2)
-        lines.push(`⚠ Price dropped ${Math.abs(data.change_percentage).toFixed(2)}% today`);
-    if (data.liability_ratio != null && data.liability_ratio > 0.6)
-        lines.push(`⚠ High liability ratio: ${data.liability_ratio}`);
+        lines.push(`⚠ Drop of ${Math.abs(data.change_percentage).toFixed(2)}% vs. prior close`);
+    if (data.liability_ratio != null && data.liability_ratio > liabThreshold)
+        lines.push(`⚠ Liability ratio at ${Number(data.liability_ratio).toFixed(2)}`);
     if (data.volume_anomaly_ratio != null && data.volume_anomaly_ratio > 2.0 && data.sell_signal)
-        lines.push(`⚠ Volume spike (${data.volume_anomaly_ratio.toFixed(1)}×) on a down day`);
+        lines.push(`⚠ Volume spike (${data.volume_anomaly_ratio.toFixed(1)}×) with downward pressure`);
     if (lines.length === 0)
-        lines.push('✓ No significant sell triggers detected');
+        lines.push('✓ No elevated downward pressure flags triggered');
 
     factors.innerHTML = lines.map(l => {
         const cls = l.startsWith('✓') ? 'factor-positive' : 'factor-warning';
@@ -269,6 +259,8 @@ function setFallbackValues() {
     document.getElementById('risk-level').textContent = '—';
     document.getElementById('hero-action').textContent = 'Could not load stock data';
     document.getElementById('hero-advice').textContent = 'Check the ticker and try again. For educational use only.';
+    const noteEl = document.getElementById('price-source-note');
+    if (noteEl) noteEl.textContent = '';
 }
 
 function formatCurrency(value) {
@@ -287,7 +279,7 @@ function loadStockData() {
         showInlineError('No ticker was entered. Defaulting to AAPL. Type a ticker and press Search to view it.');
     }
 
-    fetch(`/api/data?ticker=${ticker}`)
+    fetch(`/api/data?ticker=${encodeURIComponent(ticker)}`)
         .then(res => {
             if (!res.ok) throw new Error(`Server error: ${res.status}`);
             return res.json();
@@ -299,35 +291,27 @@ function loadStockData() {
                 return;
             }
 
-            // ── Buy signal (write this first so it's never left as —) ──
-            const buySignalText = getBuySignalText(data);
-            const isBuyOverview = buySignalText === 'Yes';
+            const trendBadgeText = getTrendBadgeText(data);
+            const isUptrendOverview = trendBadgeText === 'UPTREND';
 
-            document.getElementById('buy-signal').textContent = buySignalText;
+            document.getElementById('buy-signal').textContent = trendBadgeText;
 
-            const revVal = data.revenue_growth != null ? data.revenue_growth : '—';
-            const astVal = data.asset_growth   != null ? data.asset_growth   : '—';
-            const gfVal  = data.growth_factor  != null ? data.growth_factor  : '—';
+            document.getElementById('revenue-growth').textContent  = data.revenue_growth != null ? `${data.revenue_growth.toFixed(2)}%` : '—';
+            document.getElementById('asset-growth').textContent    = data.asset_growth   != null ? `${data.asset_growth.toFixed(2)}%`   : '—';
+            document.getElementById('growth-factor').textContent   = data.growth_factor  != null ? `${data.growth_factor} / 10`           : '—';
 
-            document.getElementById('revenue-growth').textContent  = data.revenue_growth != null ? `${data.revenue_growth}%`   : '—';
-            document.getElementById('asset-growth').textContent    = data.asset_growth   != null ? `${data.asset_growth}%`     : '—';
-            document.getElementById('growth-factor').textContent   = data.growth_factor  != null ? `${data.growth_factor} / 10` : '—';
-
-            // Financial snapshot detail rows (fin-rows section)
             const revDetail = document.getElementById('rev-growth-detail');
             const astDetail = document.getElementById('asset-growth-detail');
             const gfDetail  = document.getElementById('growth-factor-detail');
-            if (revDetail) revDetail.textContent = data.revenue_growth != null ? `${data.revenue_growth}%`    : '—%';
-            if (astDetail) astDetail.textContent = data.asset_growth   != null ? `${data.asset_growth}%`      : '—%';
-            if (gfDetail)  gfDetail.textContent  = data.growth_factor  != null ? `${data.growth_factor} / 10` : '— / 10';
+            if (revDetail) revDetail.textContent = data.revenue_growth != null ? `${data.revenue_growth.toFixed(2)}%` : '—%';
+            if (astDetail) astDetail.textContent = data.asset_growth   != null ? `${data.asset_growth.toFixed(2)}%`   : '—%';
+            if (gfDetail)  gfDetail.textContent  = data.growth_factor  != null ? `${data.growth_factor} / 10`           : '— / 10';
 
-            // Bookmark state
             const isBookmarked = bookmarks.some(b => b.ticker === ticker.toUpperCase());
             document.getElementById('bookmark-btn').innerHTML = isBookmarked
                 ? '<i class="fas fa-bookmark"></i> Bookmarked'
                 : '<i class="far fa-bookmark"></i> Bookmark';
 
-            // Quarterly table
             const tableBody = document.querySelector('#quarterly-table tbody');
             tableBody.innerHTML = '';
             if (data.quarterly_data && data.quarterly_data.length > 0) {
@@ -348,28 +332,37 @@ function loadStockData() {
                 tableBody.appendChild(row);
             }
 
-            // Key metrics
+            const formattedVolume = data.volume != null && Number.isFinite(Number(data.volume))
+                ? Number(data.volume).toLocaleString()
+                : 'N/A';
+
             document.getElementById('stock-name').textContent     = data.stock_name || ticker.toUpperCase();
             document.getElementById('current-price').textContent  = data.current_price != null ? data.current_price : 'N/A';
             document.getElementById('change').textContent         = data.change != null ? data.change : 'N/A';
             document.getElementById('change-percent').textContent = data.change_percentage != null ? data.change_percentage : 'N/A';
-            document.getElementById('volume').textContent         = data.volume != null ? data.volume : 'N/A';
+            document.getElementById('volume').textContent         = formattedVolume;
             document.getElementById('confidence').textContent     = data.confidence != null ? data.confidence : '—';
             document.getElementById('risk-level').textContent     = data.risk_level != null ? data.risk_level : '—';
-            document.getElementById('recommendation').textContent = data.buy_recommendation ? `Recommendation: ${data.buy_recommendation}` : 'Recommendation: No data available.';
-            document.getElementById('hero-action').textContent = isBuyOverview
-                ? 'Potential buy — outlook positive over next quarter'
-                : 'Hold — no strong quarterly signal detected';
-            document.getElementById('hero-advice').textContent = data.buy_probability != null
-                ? `Model confidence: ${data.buy_probability}% chance of 5%+ gain over ~3 months. For educational use only.`
-                : 'The tool is still learning. Try another ticker.';
-            document.getElementById('simple-tip').textContent     = 'This tool is for learning and basic guidance only.';
+            document.getElementById('recommendation').textContent = data.buy_recommendation
+                ? `Indicator status: ${data.buy_recommendation} (descriptive rule view)`
+                : 'Indicator status: No data available.';
+            const noteEl = document.getElementById('price-source-note');
+            if (noteEl) {
+                noteEl.textContent = data.price_source_label
+                    ? `Quote source: ${data.price_source_label}`
+                    : '';
+            }
+            document.getElementById('hero-action').textContent = isUptrendOverview
+                ? 'MA20 above MA50 with positive QoQ revenue & asset growth'
+                : 'Mixed or non-aligned MA20/MA50 and QoQ growth checks';
+            document.getElementById('hero-advice').textContent =
+                'Rule-based indicator view only — walk-forward testing showed no reliable return forecast. For educational use.';
+            document.getElementById('simple-tip').textContent =
+                'Check price charts, filings, and your own research; indicators do not predict future prices.';
 
-            // Signal cards
             renderBuySignal(data);
             renderSellSignal(data);
 
-            // ── UPGRADED HIGH-ACCURACY TRADINGVIEW ENGINE ──
             const chartSymbol = data.chart_symbol || resolveTradingViewSymbol(ticker);
             const chartContainer = document.getElementById('tradingview_chart');
             if (chartContainer) {
@@ -382,7 +375,7 @@ function loadStockData() {
                     "height": 560,
                     "symbol": chartSymbol,
                     "interval": "D",
-                    "timezone": "America/New_York", // Rooted to exchange time to align candle closes
+                    "timezone": "America/New_York",
                     "theme": "dark",
                     "style": "1",
                     "locale": "en",
@@ -392,8 +385,6 @@ function loadStockData() {
                     "allow_symbol_change": true,
                     "container_id": "tradingview_chart",
                     "with_themename": true,
-                    
-                    // Technical overlays to replicate ML configurations 
                     "studies": [
                         "MASimple@tv-basicstudies",
                         "RSI@tv-basicstudies",
@@ -415,7 +406,6 @@ function loadStockData() {
             setFallbackValues();
         });
 
-    // Fetch and render news in parallel with stock data
     loadNews(ticker);
 }
 
@@ -424,11 +414,10 @@ function loadNews(ticker) {
     const newsLabel = document.getElementById('news-ticker-label');
     if (!newsList) return;
 
-    // Show loading state
     newsList.innerHTML = '<p class="news-placeholder">Loading news…</p>';
     if (newsLabel) newsLabel.textContent = ticker;
 
-    fetch(`/api/news?ticker=${ticker}`)
+    fetch(`/api/news?ticker=${encodeURIComponent(ticker)}`)
         .then(res => res.json())
         .then(data => {
             if (data.error) {
@@ -458,7 +447,6 @@ function loadNews(ticker) {
         });
 }
 
-// Close bookmarks dropdown on outside click
 document.addEventListener('click', function(event) {
     const bookmarksList = document.getElementById('bookmarks-list');
     if (!event.target.closest('.bookmarks-dropdown') && bookmarksList.classList.contains('show')) {

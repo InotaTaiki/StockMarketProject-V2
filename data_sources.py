@@ -17,6 +17,7 @@ _VADER = SentimentIntensityAnalyzer()
 # ── API Keys ──────────────────────────────────────────────────────────────────
 POLYGON_API_KEY       = os.getenv("POLYGON_API_KEY", "").strip()
 ALPHA_VANTAGE_API_KEY = os.getenv("ALPHA_VANTAGE_API_KEY", "").strip()
+_MASSIVE_FINANCIALS_UNAVAILABLE = False
 
 if not POLYGON_API_KEY:
     print(
@@ -31,8 +32,14 @@ def _polygon_request(path: str, params: Optional[Dict[str, Any]] = None) -> Dict
     payload = {"apiKey": POLYGON_API_KEY}
     if params:
         payload.update(params)
-    response = requests.get(url, params=payload, timeout=15)
-    response.raise_for_status()
+    try:
+        response = requests.get(url, params=payload, timeout=15)
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status is not None:
+            raise RuntimeError(f"Massive API request failed with HTTP {status}") from None
+        raise RuntimeError(f"Massive API request failed ({type(exc).__name__})") from None
     return response.json()
 
 
@@ -42,7 +49,7 @@ def fetch_yfinance_price_history(ticker: str, days: int = 2500) -> List[Dict[str
     """
     Fetches historical daily OHLCV bars via yfinance (free, no rate limit).
     Returns data in Polygon-compatible format for drop-in compatibility.
-    Used for model TRAINING only.
+    Used for model training and as the live app's fundamentals source.
     """
     try:
         end   = datetime.utcnow().date()
@@ -175,22 +182,83 @@ def fetch_polygon_price_history(ticker: str, days: int = 1250) -> List[Dict[str,
 
 
 def fetch_polygon_financials(ticker: str, limit: int = 20) -> List[Dict[str, Any]]:
-    """Fetches quarterly financials from Polygon. Used by the live app."""
+    """Fetches quarterly statements from Massive and normalizes them for callers."""
+    global _MASSIVE_FINANCIALS_UNAVAILABLE
+
+    if not POLYGON_API_KEY or _MASSIVE_FINANCIALS_UNAVAILABLE:
+        return []
+
     try:
-        data = _polygon_request(
-            "/vX/reference/financials",
-            {"ticker": ticker, "timeframe": "quarterly", "limit": limit},
+        statement_paths = {
+            "income_statement": "/stocks/financials/v1/income-statements",
+            "balance_sheet": "/stocks/financials/v1/balance-sheets",
+            "cash_flow_statement": "/stocks/financials/v1/cash-flow-statements",
+        }
+        records: Dict[tuple, Dict[str, Any]] = {}
+        for statement_name, path in statement_paths.items():
+            data = _polygon_request(path, {
+                "tickers": ticker,
+                "timeframe": "quarterly",
+                "limit": limit,
+                "sort": "period_end.desc",
+            })
+            results = data.get("results", []) if isinstance(data, dict) else []
+            for item in results:
+                key = (item.get("period_end"), item.get("filing_date"))
+                record = records.setdefault(key, {
+                    "filing_date": item.get("filing_date"),
+                    "report_period": item.get("period_end"),
+                    "fiscal_year": item.get("fiscal_year"),
+                    "fiscal_period": item.get("fiscal_quarter"),
+                    "financials": {},
+                })
+                record["financials"][statement_name] = item
+
+        normalized = []
+        for record in records.values():
+            statements = record["financials"]
+            income = statements.get("income_statement", {})
+            balance = statements.get("balance_sheet", {})
+            cash_flow = statements.get("cash_flow_statement", {})
+            record["financials"] = {
+                "income_statement": {
+                    "revenues": {"value": income.get("revenue")},
+                    "operating_expenses": {"value": income.get("total_operating_expenses")},
+                    "net_income_loss": {
+                        "value": income.get("net_income")
+                        or income.get("consolidated_net_income_loss")
+                        or income.get("net_income_loss_attributable_common_shareholders")
+                    },
+                },
+                "balance_sheet": {
+                    "assets": {"value": balance.get("total_assets")},
+                    "liabilities": {"value": balance.get("total_liabilities")},
+                },
+                "cash_flow_statement": {
+                    "net_cash_flow": {"value": cash_flow.get("net_cash_from_operating_activities")},
+                },
+            }
+            normalized.append(record)
+
+        return sorted(
+            normalized,
+            key=lambda item: (item.get("report_period") or "", item.get("filing_date") or ""),
+            reverse=True,
         )
-        return data.get("results", []) if isinstance(data, dict) else []
-    except Exception as e:
-        print(f"Error fetching Polygon financials for {ticker}: {e}")
+    except RuntimeError as exc:
+        if "HTTP 403" in str(exc):
+            _MASSIVE_FINANCIALS_UNAVAILABLE = True
+        print(f"Error fetching Massive financials for {ticker}: {exc}")
+        return []
+    except Exception as exc:
+        print(f"Error fetching Massive financials for {ticker}: {exc}")
         return []
 
 
 # ── Liability thresholds — defined before the function that references them ───
 
 SECTOR_LIABILITY_THRESHOLD = {
-    "JPM": 0.92, "BAC": 0.92, "GS": 0.92, "C": 0.92, "V": 0.75, "MA": 0.75,
+    "JPM": 0.95, "BAC": 0.95, "GS": 0.95, "C": 0.95, "V": 0.75, "MA": 0.75,
     "T":   0.85,
     "XOM": 0.75, "CVX": 0.72,
     "KO":  0.78, "PG":  0.72, "WMT": 0.72, "PEP": 0.75,
@@ -199,9 +267,9 @@ SECTOR_LIABILITY_THRESHOLD = {
 DEFAULT_LIABILITY_THRESHOLD = 0.65
 
 SECTOR_THRESHOLD_MAP = {
-    "financial services": 0.92,
-    "financials":         0.92,
-    "banking":            0.92,
+    "financial services": 0.95,
+    "financials":         0.95,
+    "banking":            0.95,
     "utilities":          0.85,
     "energy":             0.75,
     "consumer staples":   0.75,
@@ -211,10 +279,11 @@ SECTOR_THRESHOLD_MAP = {
 
 
 def fetch_sector_liability_threshold(ticker: str) -> float:
-    if ticker in SECTOR_LIABILITY_THRESHOLD:
-        return SECTOR_LIABILITY_THRESHOLD[ticker]
+    normalized = (ticker or "").strip().upper()
+    if normalized in SECTOR_LIABILITY_THRESHOLD:
+        return SECTOR_LIABILITY_THRESHOLD[normalized]
     try:
-        data   = _polygon_request(f"/v3/reference/tickers/{ticker}")
+        data   = _polygon_request(f"/v3/reference/tickers/{normalized}")
         sector = data.get("results", {}).get("sic_description", "").lower()
         for key, threshold in SECTOR_THRESHOLD_MAP.items():
             if key in sector:
@@ -266,6 +335,7 @@ def resolve_tradingview_symbol(ticker: str) -> str:
         pass
 
     return normalized
+
 
 def fetch_polygon_news_sentiment(ticker: str, as_of_date, lookback_days: int = 7) -> dict:
     """

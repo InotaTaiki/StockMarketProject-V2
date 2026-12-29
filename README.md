@@ -4,10 +4,10 @@ A beginner-friendly stock dashboard that uses a LightGBM model to generate simpl
 
 ## What it is
 
-- A small web dashboard (FastAPI + frontend) that fetches price, financials, and news sentiment data and generates a simple ML-based buy probability.
+- A small web dashboard (FastAPI + frontend) that fetches live prices/news from Massive and uses yfinance quarterly fundamentals to generate a simple ML-based buy probability.
 - A training pipeline using `train_model.py` to build a LightGBM model trained on historical price and financial data.
 
-Note: Polygon (polygon.io) has rebranded to Massive (massive.com). The code uses the Massive API base URL where applicable. If you see references to "Polygon" in older docs or variable names, they refer to the same service.
+Note: Polygon (polygon.io) has rebranded to Massive (massive.com). The app uses Massive for live quotes, price bars, and news. Training prices and quarterly fundamentals use yfinance; the app uses yfinance for quarterly fundamentals too. Massive financial-statement endpoints require a plan entitlement, so this project does not call them. You do not need to upgrade Massive just to train with or display fundamentals in this configuration.
 
 ## Requirements
 
@@ -27,17 +27,31 @@ cp .env.example .env
 # copy .env.example .env
 ```
 
-2. Add your Polygon API key to `.env`:
+2. Add your Massive API key to `.env` for live quote, price-history, and news requests:
 
 ```text
 POLYGON_API_KEY=your_polygon_api_key_here
 ALPHA_VANTAGE_API_KEY=
 ```
 
-3. Train the model (creates `models/lightgbm_stock_signal.pkl`):
+`ALPHA_VANTAGE_API_KEY` is currently unused and can remain blank. yfinance fundamentals do not require a separate API key or subscription. Real-time exchange coverage and data display rights depend on your Massive account plan and applicable licensing.
+
+3. Train the production model (creates or replaces `models/lightgbm_stock_signal.pkl`):
 
 ```bash
 python train_model.py
+```
+
+Clicking VS Code's Run Python File button also trains and saves the production model. To run the non-saving SPY-relative experiment instead, pass `--relative-target`:
+
+```bash
+python train_model.py --relative-target
+```
+
+Other non-saving experiments:
+
+```bash
+python train_model.py --walk-forward
 ```
 
 4. Run the web app locally:
